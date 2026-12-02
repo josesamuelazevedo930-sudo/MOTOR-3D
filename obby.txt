@@ -1,0 +1,343 @@
+(function () {
+    if (typeof scene === "undefined" || typeof THREE === "undefined") {
+        alert("Engine 3D ainda não iniciada!");
+        return;
+    }
+
+    const MUSIC_URL = "https://github.com/josesamuelazevedo930-sudo/Musicastycon/raw/main/Different%20Heaven%20_%20EH_DE%20-%20My%20Heart%20_%20Drumstep%20_%20NCS%20-%20Copyright%20Free%20Music(MP3_160K).mp3";
+    const OBBY_EVENT_TYPE = "obby_mega_sync";
+
+    // Evita duplicar listeners/loops se rodar o script mais de uma vez
+    if (window.__obbyMegaState && window.__obbyMegaState.intervalId) {
+        clearInterval(window.__obbyMegaState.intervalId);
+    }
+
+    let currentCheckpointPos = new THREE.Vector3(0, 12, 0);
+    let activeCheckpointIndex = 0;
+    let checkpointsData = [];
+    let obbyGroup = null;
+
+    // --- UI DE AVISO E CONTROLE DE MÚSICA ---
+    let bannerEl = document.getElementById("obby-banner-ui");
+    if (!bannerEl) {
+        bannerEl = document.createElement("div");
+        bannerEl.id = "obby-banner-ui";
+        bannerEl.style.cssText = [
+            "position:fixed; top:52px; left:50%; transform:translateX(-50%);",
+            "background:rgba(15,23,42,0.88); color:#facc15; border:1px solid #facc15;",
+            "padding:7px 14px; border-radius:999px; font-size:12px; font-weight:bold;",
+            "z-index:200; pointer-events:none; display:none; white-space:nowrap;",
+            "box-shadow:0 4px 14px rgba(0,0,0,0.5);"
+        ].join(" ");
+        document.body.appendChild(bannerEl);
+    }
+
+    let muteBtn = document.getElementById("obby-music-btn");
+    if (!muteBtn) {
+        muteBtn = document.createElement("button");
+        muteBtn.id = "obby-music-btn";
+        muteBtn.style.cssText = [
+            "position:fixed; bottom:115px; right:25px; z-index:105;",
+            "background:rgba(0,0,0,0.75); color:#fff; border:1px solid #facc15;",
+            "border-radius:8px; padding:7px 10px; font-size:11px; font-weight:bold; cursor:pointer;"
+        ].join(" ");
+        document.body.appendChild(muteBtn);
+    }
+
+    function showBanner(text, duration = 2600) {
+        bannerEl.innerText = text;
+        bannerEl.style.display = "block";
+        clearTimeout(bannerEl._timer);
+        bannerEl._timer = setTimeout(() => {
+            bannerEl.style.display = "none";
+        }, duration);
+    }
+
+    // --- MÚSICA EM LOOP ---
+    let audioEl = document.getElementById("obby-bgm-audio");
+    if (!audioEl) {
+        audioEl = document.createElement("audio");
+        audioEl.id = "obby-bgm-audio";
+        audioEl.loop = true;
+        audioEl.volume = 0.45;
+        audioEl.crossOrigin = "anonymous";
+        document.body.appendChild(audioEl);
+    }
+    if (audioEl.src !== MUSIC_URL) {
+        audioEl.src = MUSIC_URL;
+    }
+
+    function updateMusicButtonLabel() {
+        muteBtn.innerText = audioEl.muted ? "🔇 MÚSICA: OFF" : "🎵 MÚSICA: ON";
+    }
+
+    muteBtn.onclick = () => {
+        audioEl.muted = !audioEl.muted;
+        if (!audioEl.muted && audioEl.paused) {
+            audioEl.play().catch(() => {});
+        }
+        updateMusicButtonLabel();
+    };
+
+    function playLoopMusic() {
+        updateMusicButtonLabel();
+        audioEl.play().catch(() => {
+            // Caso o navegador bloqueie autoplay sem gesto recente
+            const resumeOnce = () => {
+                audioEl.play().catch(() => {});
+                window.removeEventListener("touchstart", resumeOnce);
+                window.removeEventListener("click", resumeOnce);
+            };
+            window.addEventListener("touchstart", resumeOnce, { once: true });
+            window.addEventListener("click", resumeOnce, { once: true });
+        });
+    }
+
+    // --- CONSTRUÇÃO DO OBBY GRANDE ---
+    function buildPlatform(parent, x, y, z, w, h, d, colorHex) {
+        const geo = new THREE.BoxGeometry(w, h, d);
+        const mat = new THREE.MeshBasicMaterial({ color: colorHex });
+        const mesh = new THREE.Mesh(geo, mat);
+        // Topo da plataforma fica exatamente em y
+        mesh.position.set(x, y - h / 2, z);
+        parent.add(mesh);
+
+        // Borda leve para facilitar leitura de distância no 3D
+        const edges = new THREE.EdgesGeometry(geo);
+        const line = new THREE.LineSegments(
+            edges,
+            new THREE.LineBasicMaterial({ color: 0x0f172a })
+        );
+        line.position.copy(mesh.position);
+        parent.add(line);
+        return mesh;
+    }
+
+    function createCheckpointVisual(parent, index, label, x, y, z, isStart = false) {
+        const cpGroup = new THREE.Group();
+        cpGroup.position.set(x, y, z);
+
+        const padColor = isStart ? 0x22c55e : 0xef4444;
+        const pad = new THREE.Mesh(
+            new THREE.CylinderGeometry(5.5, 6.2, 0.8, 20),
+            new THREE.MeshBasicMaterial({ color: padColor })
+        );
+        pad.position.y = 0.4;
+        cpGroup.add(pad);
+
+        const ring = new THREE.Mesh(
+            new THREE.TorusGeometry(4.2, 0.35, 10, 28),
+            new THREE.MeshBasicMaterial({ color: 0xfacc15 })
+        );
+        ring.position.y = 5.5;
+        cpGroup.add(ring);
+
+        parent.add(cpGroup);
+
+        return {
+            index,
+            label,
+            pos: new THREE.Vector3(x, y + 4, z),
+            pad,
+            ring,
+            activated: isStart
+        };
+    }
+
+    function buildMegaObby(seed = 1) {
+        if (mapModel) {
+            scene.remove(mapModel);
+        }
+
+        obbyGroup = new THREE.Group();
+        checkpointsData = [];
+        activeCheckpointIndex = 0;
+
+        // Fundo de céu vibrante para o obby
+        scene.background = new THREE.Color(0x1e3a8a);
+
+        let curX = 0;
+        let curY = 0;
+        let curZ = 0;
+        let cpCounter = 0;
+
+        // 1. Plataforma Inicial + Checkpoint 0
+        buildPlatform(obbyGroup, curX, curY, curZ, 26, 4, 26, 0x334155);
+        checkpointsData.push(
+            createCheckpointVisual(obbyGroup, cpCounter++, "INÍCIO", curX, curY, curZ, true)
+        );
+        currentCheckpointPos.set(curX, curY + 5, curZ);
+
+        // 2. Trecho 1: Sequência de blocos largos (avanço em -Z)
+        for (let i = 0; i < 8; i++) {
+            curZ -= 22;
+            curX += Math.sin(i * 0.9 + seed) * 5;
+            const palette = [0x3b82f6, 0x06b6d4, 0x6366f1];
+            buildPlatform(obbyGroup, curX, curY, curZ, 15, 3, 15, palette[i % palette.length]);
+        }
+
+        // Checkpoint 1
+        curZ -= 22;
+        buildPlatform(obbyGroup, curX, curY, curZ, 22, 4, 22, 0x1e293b);
+        checkpointsData.push(
+            createCheckpointVisual(obbyGroup, cpCounter++, "CHECKPOINT 1", curX, curY, curZ, false)
+        );
+
+        // 3. Trecho 2: Subida gradual com blocos médios
+        for (let i = 0; i < 9; i++) {
+            curZ -= 20;
+            curY += 2.2;
+            curX += Math.cos(i * 0.8) * 6;
+            buildPlatform(obbyGroup, curX, curY, curZ, 13, 3, 13, 0xf59e0b);
+        }
+
+        // Checkpoint 2
+        curZ -= 22;
+        buildPlatform(obbyGroup, curX, curY, curZ, 22, 4, 22, 0x1e293b);
+        checkpointsData.push(
+            createCheckpointVisual(obbyGroup, cpCounter++, "CHECKPOINT 2", curX, curY, curZ, false)
+        );
+
+        // 4. Trecho 3: Zigue-zague mais técnico (esquerda / direita)
+        for (let i = 0; i < 10; i++) {
+            curZ -= 21;
+            const zig = (i % 2 === 0 ? 1 : -1) * 12;
+            buildPlatform(obbyGroup, curX + zig, curY, curZ, 12, 3, 12, 0xec4899);
+        }
+
+        // Checkpoint 3
+        curZ -= 22;
+        buildPlatform(obbyGroup, curX, curY, curZ, 22, 4, 22, 0x1e293b);
+        checkpointsData.push(
+            createCheckpointVisual(obbyGroup, cpCounter++, "CHECKPOINT 3", curX, curY, curZ, false)
+        );
+
+        // 5. Trecho 4: Ponte longa + ilhas alternadas
+        curZ -= 28;
+        buildPlatform(obbyGroup, curX, curY, curZ, 8, 2.5, 36, 0x8b5cf6);
+        curZ -= 28;
+
+        for (let i = 0; i < 8; i++) {
+            curZ -= 21;
+            curY += (i % 2 === 0 ? 1.8 : -1.2);
+            curX += Math.sin(i * 1.2) * 8;
+            buildPlatform(obbyGroup, curX, curY, curZ, 11.5, 3, 11.5, 0x14b8a6);
+        }
+
+        // Checkpoint 4
+        curZ -= 22;
+        buildPlatform(obbyGroup, curX, curY, curZ, 22, 4, 22, 0x1e293b);
+        checkpointsData.push(
+            createCheckpointVisual(obbyGroup, cpCounter++, "CHECKPOINT 4", curX, curY, curZ, false)
+        );
+
+        // 6. Trecho 5: Escadaria alta até o topo
+        for (let i = 0; i < 12; i++) {
+            curZ -= 18;
+            curY += 3.0;
+            curX += Math.sin(i * 0.6) * 4;
+            buildPlatform(obbyGroup, curX, curY, curZ, 14, 3, 14, 0xf97316);
+        }
+
+        // Checkpoint 5 (Final / Topo)
+        curZ -= 24;
+        buildPlatform(obbyGroup, curX, curY, curZ, 30, 5, 30, 0x15803d);
+        checkpointsData.push(
+            createCheckpointVisual(obbyGroup, cpCounter++, "TOPO DO OBBY!", curX, curY, curZ, false)
+        );
+
+        mapModel = obbyGroup;
+        scene.add(mapModel);
+
+        // Posiciona o jogador no início do Obby
+        if (player) {
+            player.position.set(0, 8, 0);
+            if (typeof velY !== "undefined") velY = 0;
+        }
+    }
+
+    // --- DETECÇÃO DE CHECKPOINT E RESPAWN ---
+    function checkCheckpointsAndFall() {
+        if (!player || !checkpointsData.length) return;
+
+        for (let i = 0; i < checkpointsData.length; i++) {
+            const cp = checkpointsData[i];
+            cp.ring.rotation.z += 0.03;
+
+            const dx = player.position.x - cp.pos.x;
+            const dz = player.position.z - cp.pos.z;
+            const dy = Math.abs(player.position.y - cp.pos.y);
+            const distXZ = Math.hypot(dx, dz);
+
+            if (distXZ < 8.5 && dy < 14 && i > activeCheckpointIndex) {
+                activeCheckpointIndex = i;
+                currentCheckpointPos.set(cp.pos.x, cp.pos.y + 4, cp.pos.z);
+                cp.pad.material.color.setHex(0x22c55e);
+                cp.activated = true;
+                showBanner("✅ " + cp.label + " ALCANÇADO!", 2800);
+            }
+        }
+
+        // Se cair abaixo do percurso, volta para o último checkpoint
+        if (player.position.y < -35) {
+            player.position.copy(currentCheckpointPos);
+            if (typeof velY !== "undefined") velY = 0;
+            showBanner("🔄 Voltando para o Checkpoint " + activeCheckpointIndex, 1800);
+        }
+    }
+
+    // --- SINCRONIZAÇÃO MULTIPLAYER VIA MQTT ---
+    function broadcastObbyToRoom(seed) {
+        if (typeof mqttClient !== "undefined" && mqttClient && mqttClient.isConnected() && typeof roomTopic !== "undefined") {
+            const payload = {
+                type: OBBY_EVENT_TYPE,
+                id: typeof playerId !== "undefined" ? playerId : "unknown",
+                seed: seed
+            };
+            const msg = new Paho.MQTT.Message(JSON.stringify(payload));
+            msg.destinationName = roomTopic;
+            mqttClient.send(msg);
+        }
+    }
+
+    function hookMqttListener() {
+        if (typeof mqttClient === "undefined" || !mqttClient) return;
+        if (mqttClient.__obbyHooked) return;
+        mqttClient.__obbyHooked = true;
+
+        const prevOnMessage = mqttClient.onMessageArrived;
+        mqttClient.onMessageArrived = function (message) {
+            try {
+                const data = JSON.parse(message.payloadString);
+                if (data && data.type === OBBY_EVENT_TYPE && data.id !== playerId) {
+                    buildMegaObby(data.seed || 1);
+                    playLoopMusic();
+                    showBanner("🧱 Obby carregado pelo jogador da sala!", 3000);
+                }
+            } catch (e) {}
+
+            if (typeof prevOnMessage === "function") {
+                prevOnMessage.call(this, message);
+            }
+        };
+    }
+
+    // --- INICIALIZAÇÃO ---
+    const seed = Math.floor(Math.random() * 900) + 100;
+    buildMegaObby(seed);
+    hookMqttListener();
+    broadcastObbyToRoom(seed);
+    playLoopMusic();
+
+    const intervalId = setInterval(() => {
+        checkCheckpointsAndFall();
+    }, 80);
+
+    window.__obbyMegaState = {
+        intervalId,
+        audioEl,
+        checkpointsData
+    };
+
+    showBanner("🚀 Obby Grande + Checkpoints + Música carregados!", 3000);
+})();
